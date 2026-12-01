@@ -1,16 +1,12 @@
 import { timingSafeEqual } from "node:crypto";
-
-type MockKeyRow = {
-  id?: string;
-  key?: string;
-  type?: string;
-  expire?: number;
-  used?: boolean;
-  device?: string;
-  createdAt?: number;
-  activatedAt?: number;
-  expiresAt?: number;
-};
+import { activationExpirySeconds } from "../shared/rbxis";
+import {
+  deleteLicensesByIds,
+  LicenseApiError,
+  listLicenses,
+  MAX_TOTAL_LICENSES,
+  type LicenseRecord,
+} from "../server/licenses-api";
 
 type ApiRequest = { method?: string; headers?: Record<string, string | string[] | undefined> };
 type ApiResponse = {
@@ -19,8 +15,6 @@ type ApiResponse = {
   end(value: string): void;
 };
 
-const MOCKAPI_KEYS_URL = process.env.MOCKAPI_KEYS_URL?.trim() || "https://6ac92b96fd7c536b1bda8e99.mockapi.io/licencas";
-
 function authorized(header: string | string[] | undefined, secret: string) {
   if (typeof header !== "string" || !secret) return false;
   const expected = Buffer.from(`Bearer ${secret}`);
@@ -28,44 +22,13 @@ function authorized(header: string | string[] | undefined, secret: string) {
   return expected.length === received.length && timingSafeEqual(expected, received);
 }
 
-function expirySeconds(row: MockKeyRow) {
+function expirySeconds(row: LicenseRecord) {
   if (row.type === "perm") return 0;
   const savedExpiry = Number(row.expiresAt ?? 0);
   if (savedExpiry > 0) return savedExpiry;
   const activatedAt = Number(row.activatedAt ?? 0) || ((row.used || row.device) ? Number(row.createdAt ?? 0) : 0);
   if (!activatedAt) return 0;
-  const amount = Math.max(1, Number(row.expire) || 1);
-  return activatedAt + amount * (row.type === "hourly" ? 60 * 60 : 24 * 60 * 60);
-}
-
-async function listAllKeys() {
-  const rows: MockKeyRow[] = [];
-  const seen = new Set<string>();
-  for (let page = 1; page <= 1000; page++) {
-    const response = await fetch(`${MOCKAPI_KEYS_URL}?page=${page}&limit=100&sortBy=createdAt&order=desc`, { cache: "no-store" });
-    if (!response.ok) throw new Error(`MockAPI list failed with status ${response.status}`);
-    const current = await response.json() as MockKeyRow[];
-    if (!Array.isArray(current)) throw new Error("MockAPI returned an invalid license list");
-    for (const row of current) {
-      const id = String(row.id ?? row.key ?? "");
-      if (id && !seen.has(id)) {
-        seen.add(id);
-        rows.push(row);
-      }
-    }
-    if (current.length < 100) break;
-  }
-  return rows;
-}
-
-async function deleteKey(id: string) {
-  const response = await fetch(`${MOCKAPI_KEYS_URL}/${encodeURIComponent(id)}`, {
-    method: "DELETE",
-    headers: { "content-type": "application/json" },
-    cache: "no-store",
-  });
-  // Concurrent login/list requests may have already removed the same expired row.
-  if (!response.ok && response.status !== 404) throw new Error(`MockAPI delete failed with status ${response.status}`);
+  return activationExpirySeconds(row.type, Number(row.expire) || 1, activatedAt);
 }
 
 function respond(res: ApiResponse, status: number, payload: unknown) {
@@ -81,18 +44,28 @@ export default async function cleanupExpired(req: ApiRequest, res: ApiResponse) 
   if (!authorized(req.headers?.authorization, cronSecret)) return respond(res, 401, { success: false, error: "Unauthorized" });
 
   try {
-    const rows = await listAllKeys();
+    const rows = await listLicenses();
+    if (rows.length > MAX_TOTAL_LICENSES) {
+      return respond(res, 413, { success: false, error: "A API excede o limite de 1.000 keys definido para este fluxo." });
+    }
     const now = Math.floor(Date.now() / 1000);
     const expired = rows.filter(row => {
       const expiry = expirySeconds(row);
       return expiry > 0 && expiry <= now;
     });
-    const ids = expired.map(row => String(row.id ?? row.key ?? "")).filter(Boolean);
-    for (let index = 0; index < ids.length; index += 5) {
-      await Promise.all(ids.slice(index, index + 5).map(deleteKey));
+    if (expired.length) {
+      await deleteLicensesByIds(expired.map(row => row.id ?? row.key));
     }
-    return respond(res, 200, { success: true, scanned: rows.length, deleted: ids.length });
-  } catch {
+    return respond(res, 200, { success: true, scanned: rows.length, deleted: expired.length });
+  } catch (error) {
+    if (error instanceof LicenseApiError) {
+      const routeMissing = error.upstreamStatus === 404;
+      const status = routeMissing ? 503 : error.httpStatus;
+      const message = routeMissing
+        ? "A API Discloud precisa receber o patch autenticado /api/delete-batch para limpar expiradas com segurança."
+        : error.message;
+      return respond(res, status, { success: false, error: message });
+    }
     return respond(res, 500, { success: false, error: "Expired-key cleanup failed" });
   }
 }

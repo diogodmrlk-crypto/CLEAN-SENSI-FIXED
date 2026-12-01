@@ -11,7 +11,7 @@ export const PERFORMANCE_LEVELS = ["low", "medium", "high"] as const;
 export const DURATION_UNITS = ["hours", "days", "weeks", "months", "years"] as const;
 export type DurationUnit = (typeof DURATION_UNITS)[number];
 
-/** MockAPI stores hourly expiry in hours and all other temporary plans in days. A month is 30 days. */
+/** A API de licenças armazena a duração horária em horas e os demais planos temporários em dias. Um mês equivale a 30 dias. */
 export function durationInDays(value: number, unit: DurationUnit) {
   if (unit === "hours") return value / 24;
   if (unit === "days") return value;
@@ -36,7 +36,7 @@ export function durationFromStoredExpiry(type: string, expire: number): { value:
   return { value: amount, unit: "days" };
 }
 
-/** Returns a MockAPI expiresAt Unix timestamp; hourly licenses last exactly one hour from first activation. */
+/** Retorna um expiresAt Unix timestamp; licenças horárias duram exatamente uma hora desde a primeira ativação. */
 export function activationExpirySeconds(type: string, expire: number, activatedAt: number) {
   if (type === "perm") return 0;
   const secondsPerUnit = type === "hourly" ? 60 * 60 : 24 * 60 * 60;

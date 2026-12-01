@@ -1,5 +1,13 @@
-import { InsertProductLicense, InsertSensitivityHistory, InsertUser, ProductLicense } from "../drizzle/schema";
-import { createMockKey, deleteMockKey, findMockKey, getMockKey, listMockKeys, mockKeyId, mockKeyToLicense, updateMockKey } from "./mockapi";
+import { InsertSensitivityHistory, InsertUser, ProductLicense } from "../drizzle/schema";
+import {
+  createLicense,
+  deleteLicenseById,
+  deleteLicensesByIds,
+  findLicenseByKey,
+  licenseRecordToProductLicense,
+  listLicenses,
+  updateLicenseById,
+} from "./licenses-api";
 import { activationExpirySeconds, storedExpiryForPlan, DURATION_UNITS } from "../shared/rbxis";
 
 type DurationUnit = (typeof DURATION_UNITS)[number];
@@ -20,112 +28,133 @@ type HistoryRecord = {
   createdAt: string;
 };
 
+function apiType(planId: string) {
+  if (planId === "hour" || planId === "hourly") return "hourly";
+  if (planId === "week" || planId === "weekly") return "weekly";
+  if (planId === "month" || planId === "monthly") return "monthly";
+  if (planId === "year" || planId === "yearly") return "yearly";
+  return planId;
+}
+
 export async function getDb() { return null; }
 export async function upsertUser(_user: InsertUser): Promise<void> { return; }
 export async function getUserByOpenId(_openId: string) { return undefined; }
 
 export async function createProductLicense(input: { username: string; planId: string; durationValue: number; durationUnit: DurationUnit; expiresAt: Date }) {
-  return mockKeyToLicense(await createMockKey(input));
+  const type = apiType(input.planId);
+  const record = await createLicense({
+    username: input.username,
+    type,
+    expire: storedExpiryForPlan(type, input.durationValue, input.durationUnit),
+    now: Math.floor(Date.now() / 1000),
+  });
+  return licenseRecordToProductLicense(record);
 }
 
 export async function getLicenseByCredentials(username: string, accessKey: string) {
-  const key = await findMockKey(username, accessKey);
-  if (!key) return undefined;
-  const license = mockKeyToLicense(key);
-  return { license, user: { id: license.userId } as any };
+  const record = await findLicenseByKey(accessKey);
+  if (!record) return undefined;
+  const license = licenseRecordToProductLicense(record);
+  return { license, user: { id: license.userId, username } as any };
 }
 
 export async function getActiveLicenseSession(userId: number, licenseId: number) {
-  const keys = await listMockKeys();
-  const key = keys.find(item => mockKeyToLicense(item).id === licenseId && mockKeyToLicense(item).userId === userId);
-  if (!key) return undefined;
-  const license = mockKeyToLicense(key);
+  const records = await listLicenses();
+  const record = records.find(item => {
+    const license = licenseRecordToProductLicense(item);
+    return license.id === licenseId && license.userId === userId;
+  });
+  if (!record) return undefined;
+  const license = licenseRecordToProductLicense(record);
   if (license.status !== "active" || license.expiresAt.getTime() <= Date.now()) return undefined;
   return { license, user: { id: license.userId } as any };
 }
 
 export async function markLicenseLoggedIn(id: number, deviceId: string): Promise<Date | undefined> {
-  const key = (await listMockKeys()).find(item => mockKeyToLicense(item).id === id);
-  if (!key?.id) return undefined;
+  const record = (await listLicenses()).find(item => licenseRecordToProductLicense(item).id === id);
+  if (!record?.id) return undefined;
   const now = Math.floor(Date.now() / 1000);
-  const activatedAt = key.activatedAt || now;
-  const expiresAt = key.expiresAt || activationExpirySeconds(key.type, key.expire, activatedAt);
-  await updateMockKey(key.id, { device: deviceId, used: true, activatedAt, expiresAt, onlineAt: now });
+  const activatedAt = record.activatedAt || now;
+  const expiresAt = record.expiresAt || activationExpirySeconds(record.type, record.expire, activatedAt);
+  await updateLicenseById(record.id, { device: deviceId, used: true, activatedAt, expiresAt, onlineAt: now });
   return expiresAt ? new Date(expiresAt * 1000) : undefined;
 }
 
 export async function listProductLicenses() {
-  return (await listMockKeys()).map(mockKeyToLicense).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+  return (await listLicenses()).map(licenseRecordToProductLicense).sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
 }
 
 export async function getProductLicense(id: number) {
-  const key = (await listMockKeys()).find(item => mockKeyToLicense(item).id === id);
-  return key ? mockKeyToLicense(key) : undefined;
+  const record = (await listLicenses()).find(item => licenseRecordToProductLicense(item).id === id);
+  return record ? licenseRecordToProductLicense(record) : undefined;
 }
 
 export async function updateProductLicense(id: number, values: Partial<Pick<ProductLicense, "status" | "planId" | "durationValue" | "expiresAt" | "deviceId" | "lastLoginAt">> & { durationUnit?: DurationUnit }) {
-  const key = (await listMockKeys()).find(item => mockKeyToLicense(item).id === id);
-  if (!key?.id) throw new Error("Licença não encontrada");
+  const record = (await listLicenses()).find(item => licenseRecordToProductLicense(item).id === id);
+  if (!record?.id) throw new Error("Licença não encontrada");
   const patch: Record<string, unknown> = {};
   if (values.status) patch.status = values.status;
   if (values.deviceId !== undefined) { patch.device = values.deviceId ?? ""; if (values.deviceId === null) patch.used = false; }
   if (values.lastLoginAt) patch.activatedAt = Math.floor(new Date(values.lastLoginAt).getTime() / 1000);
   if (values.expiresAt) patch.expiresAt = Math.floor(new Date(values.expiresAt).getTime() / 1000);
   if (values.planId) {
-    const nextType = values.planId === "week" ? "weekly" : values.planId === "month" ? "monthly" : values.planId === "year" ? "yearly" : values.planId;
+    const nextType = apiType(values.planId);
     patch.type = nextType;
-    if (nextType === "hourly" && key.type !== "hourly") {
+    if (nextType === "hourly" && record.type !== "hourly") {
       patch.expire = 1;
-      patch.expiresAt = key.activatedAt ? activationExpirySeconds("hourly", 1, key.activatedAt) : 0;
-    } else if (nextType === "monthly" && key.type !== "monthly") {
+      patch.expiresAt = record.activatedAt ? activationExpirySeconds("hourly", 1, record.activatedAt) : 0;
+    } else if (nextType === "monthly" && record.type !== "monthly") {
       patch.expire = 30;
-      patch.expiresAt = key.activatedAt ? Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60 : 0;
-    } else if (nextType === "perm" && key.type !== "perm") {
+      patch.expiresAt = record.activatedAt ? Math.floor(Date.now() / 1000) + 30 * 24 * 60 * 60 : 0;
+    } else if (nextType === "perm" && record.type !== "perm") {
       patch.expire = 0;
       patch.expiresAt = 0;
     }
   }
-  if (values.durationValue) patch.expire = values.durationUnit ? storedExpiryForPlan(values.planId ?? key.type, values.durationValue, values.durationUnit) : values.durationValue;
-  return mockKeyToLicense(await updateMockKey(key.id, patch));
+  if (values.durationValue) {
+    const planId = apiType(values.planId ?? record.type);
+    patch.expire = values.durationUnit ? storedExpiryForPlan(planId, values.durationValue, values.durationUnit) : values.durationValue;
+  }
+  return licenseRecordToProductLicense(await updateLicenseById(record.id, patch));
 }
 
 export async function deleteProductLicense(id: number) {
-  const key = (await listMockKeys()).find(item => mockKeyToLicense(item).id === id);
-  if (!key?.id) throw new Error("Licença não encontrada");
-  return deleteMockKey(key.id);
+  const record = (await listLicenses()).find(item => licenseRecordToProductLicense(item).id === id);
+  if (!record?.id) throw new Error("Licença não encontrada");
+  return deleteLicenseById(record.id);
 }
 
 export async function deleteAllProductLicenses() {
-  const keys = await listMockKeys();
-  for (const key of keys) await deleteMockKey(key.id ?? key.key);
-  return { success: true as const, count: keys.length };
+  const records = await listLicenses();
+  await deleteLicensesByIds(records.map(record => record.id ?? record.key));
+  return { success: true as const, count: records.length };
 }
 
 async function keyForUser(userId: number) {
-  return (await listMockKeys()).find(item => mockKeyToLicense(item).userId === userId);
+  return (await listLicenses()).find(item => licenseRecordToProductLicense(item).userId === userId);
 }
 
 export async function listHistoryForUser(userId: number, favoritesOnly = false) {
-  const key = await keyForUser(userId);
-  const history = (key?.history ?? []) as HistoryRecord[];
+  const record = await keyForUser(userId);
+  const history = Array.isArray(record?.history) ? record.history as HistoryRecord[] : [];
   return history.filter(item => !favoritesOnly || Boolean(item.favorite)).sort((a, b) => new Date(String(b.createdAt)).getTime() - new Date(String(a.createdAt)).getTime());
 }
 
 export async function createHistory(values: InsertSensitivityHistory) {
-  const key = await keyForUser(Number(values.userId));
-  if (!key?.id) throw new Error("Licença não encontrada");
-  const history = (key.history ?? []) as HistoryRecord[];
-  const record: HistoryRecord = { ...values, id: Date.now(), favorite: Boolean(values.favorite), createdAt: new Date().toISOString() } as HistoryRecord;
-  await updateMockKey(key.id, { history: [record, ...history].slice(0, 100) });
-  return record;
+  const record = await keyForUser(Number(values.userId));
+  if (!record?.id) throw new Error("Licença não encontrada");
+  const history = Array.isArray(record.history) ? record.history as HistoryRecord[] : [];
+  const item: HistoryRecord = { ...values, id: Date.now(), favorite: Boolean(values.favorite), createdAt: new Date().toISOString() } as HistoryRecord;
+  await updateLicenseById(record.id, { history: [item, ...history].slice(0, 100) });
+  return item;
 }
 
 export async function toggleHistoryFavorite(userId: number, historyId: number) {
-  const key = await keyForUser(userId);
-  if (!key?.id) return undefined;
-  const history = (key.history ?? []) as HistoryRecord[];
+  const record = await keyForUser(userId);
+  if (!record?.id) return undefined;
+  const history = Array.isArray(record.history) ? record.history as HistoryRecord[] : [];
   const updated = history.map(item => item.id === historyId ? { ...item, favorite: !Boolean(item.favorite) } : item);
-  await updateMockKey(key.id, { history: updated });
+  await updateLicenseById(record.id, { history: updated });
   return updated.find(item => item.id === historyId);
 }
 

@@ -1,0 +1,52 @@
+diff --git a/index.js b/index.js
+--- a/index.js
++++ b/index.js
+@@ -33,12 +33,17 @@
+ app.set("trust proxy", 1);
+ app.use(helmet({ contentSecurityPolicy: false }));
+ app.use(express.json({ limit: "1mb" }));
+-// Permite que o painel CLEAN-SENSI consulte a listagem JSON em outro domínio.
++// CORS público apenas para leitura. Escritas autenticadas são feitas backend-a-backend.
+ app.use((req,res,next)=>{
+-  res.setHeader("Access-Control-Allow-Origin","*");
+-  res.setHeader("Access-Control-Allow-Methods","GET,POST,PUT,PATCH,DELETE,OPTIONS");
+-  res.setHeader("Access-Control-Allow-Headers","Content-Type,Authorization,x-api-key");
+-  if(req.method==="OPTIONS") return res.sendStatus(204);
++  if(req.method==="OPTIONS") {
++    const requestedMethod=req.get("Access-Control-Request-Method")||"";
++    if(requestedMethod && requestedMethod!=="GET") return res.sendStatus(403);
++    res.setHeader("Access-Control-Allow-Origin","*");
++    res.setHeader("Access-Control-Allow-Methods","GET,OPTIONS");
++    res.setHeader("Access-Control-Allow-Headers","Content-Type");
++    return res.sendStatus(204);
++  }
++  if(req.method==="GET") res.setHeader("Access-Control-Allow-Origin","*");
+   next();
+ });
+ app.use(cookieSession({
+@@ -77,6 +82,7 @@
+ const allStmt = db.prepare("SELECT * FROM licenses ORDER BY createdAt DESC");
+ const byId = db.prepare("SELECT * FROM licenses WHERE id=?");
+ const byKey = db.prepare("SELECT * FROM licenses WHERE key=?");
++const deleteById = db.prepare("DELETE FROM licenses WHERE id=?");
+ const insert = db.prepare(`INSERT INTO licenses
+ (id,key,username,used,device,expire,type,createdAt,activatedAt,expiresAt,status,onlineAt,history)
+ VALUES (@id,@key,@username,@used,@device,@expire,@type,@createdAt,@activatedAt,@expiresAt,@status,@onlineAt,@history)`);
+@@ -138,5 +144,17 @@
+ app.put("/licencas/:id",writeLimiter,requireSync,(req,res)=>{try{const old=byId.get(clean(req.params.id,100));if(!old)return res.status(404).json({error:"Licença não encontrada."});const row=normalize({...req.body,id:old.id},old);update.run(row);res.json(fromDb(byId.get(row.id)));}catch(e){res.status(400).json({error:e.message});}});
+ app.patch("/licencas/:id",writeLimiter,requireSync,(req,res)=>{try{const old=byId.get(clean(req.params.id,100));if(!old)return res.status(404).json({error:"Licença não encontrada."});const row=normalize({...req.body,id:old.id},old);update.run(row);res.json(fromDb(byId.get(row.id)));}catch(e){res.status(400).json({error:e.message});}});
+ app.delete("/licencas/:id",writeLimiter,requireSync,(req,res)=>{const result=db.prepare("DELETE FROM licenses WHERE id=?").run(clean(req.params.id,100));if(!result.changes)return res.status(404).json({error:"Licença não encontrada."});res.json({success:true});});
++// Exclusão atômica e idempotente em lote. CLEAN-SENSI envia somente IDs obtidos da listagem.
++app.post("/api/delete-batch",writeLimiter,requireSync,(req,res)=>{
++ try {
++  const ids=req.body?.ids;
++  if(!Array.isArray(ids)||ids.length<1||ids.length>1000)return res.status(400).json({error:"Envie de 1 a 1000 IDs por chamada."});
++  const cleaned=ids.map(id=>clean(id,100));
++  if(cleaned.some(id=>!id)||new Set(cleaned).size!==cleaned.length)return res.status(400).json({error:"Os IDs devem ser válidos e únicos."});
++  const deleted=db.transaction(()=>cleaned.reduce((total,id)=>total+deleteById.run(id).changes,0))();
++  // count confirma que todos os IDs foram processados; deleted informa quantos existiam.
++  res.json({success:true,count:cleaned.length,deleted});
++ } catch(e){res.status(500).json({error:"Não foi possível concluir a exclusão em lote."});}
++});
+ app.post("/api/admin/login",loginLimiter,(req,res)=>{
+  if(!safeEqual(req.body?.password,ADMIN_PASSWORD))return res.status(401).json({error:"Senha incorreta."});

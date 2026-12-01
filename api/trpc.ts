@@ -1,15 +1,8 @@
-import { createHash, createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import superjson from "superjson";
+import { createLicense as createPurpouLicense, deleteLicenseById, deleteLicensesByIds, LicenseApiError, listLicenses, updateLicenseById, type LicenseRecord } from "../server/licenses-api";
 
-type MockKey = {
-  id?: string; key: string; username?: string; used?: boolean; device?: string; expire?: number;
-  type?: string; createdAt?: number; activatedAt?: number; expiresAt?: number;
-  status?: "active" | "revoked" | "blocked";
-  history?: Array<Record<string, any>>; onlineAt?: number;
-};
-
-const MOCKAPI_KEYS_URL = process.env.MOCKAPI_KEYS_URL?.trim() || "https://6ac92b96fd7c536b1bda8e99.mockapi.io/licencas";
-const ADMIN_KEY = process.env.RBXIS_ADMIN_KEY?.trim() || "";
+const adminKey = () => process.env.RBXIS_ADMIN_KEY?.trim() || "";
 const DURATION_UNITS = ["hours", "days", "weeks", "months", "years"] as const;
 const VALID_PLAN_IDS = new Set<string>(["hourly", "daily", "weekly", "monthly", "perm"]);
 const VALID_DURATION_UNITS = new Set<string>(DURATION_UNITS);
@@ -47,7 +40,7 @@ function tokenForAdmin() {
   return `${payload}.${sign(payload)}`;
 }
 
-function tokenForUser(key: MockKey) {
+function tokenForUser(key: LicenseRecord) {
   const keyExpiresAt = keyExpirySeconds(key);
   const expiresAt = keyExpiresAt ? keyExpiresAt * 1000 : Date.now() + 31_536_000_000;
   const payload = encode(JSON.stringify({ role: "user", accessKey: key.key, username: key.key, expiresAt }));
@@ -78,66 +71,37 @@ function readAdminSession(req: any) {
   return session?.role === "admin" ? session : null;
 }
 
-async function mockRequest<T>(path = "", init?: RequestInit): Promise<T> {
-  const method = init?.method ?? "GET";
-  const requestPath = path || (method === "GET" ? "?sortBy=createdAt&order=desc" : "");
-  const response = await fetch(`${MOCKAPI_KEYS_URL}${requestPath}`, {
-    ...init,
-    headers: { "content-type": "application/json", ...(init?.headers ?? {}) },
-    cache: "no-store",
-  });
-  if (!response.ok) {
-    const detail = await response.text().catch(() => "");
-    throw new Error(`MockAPI respondeu ${response.status}${detail ? `: ${detail.slice(0, 160)}` : ""}`);
-  }
-  if (response.status === 204) return undefined as T;
-  return response.json() as Promise<T>;
-}
-
-async function deleteMockKeyIfPresent(id: string) {
-  const response = await fetch(`${MOCKAPI_KEYS_URL}/${encodeURIComponent(id)}`, { method: "DELETE", headers: { "content-type": "application/json" }, cache: "no-store" });
-  if (!response.ok && response.status !== 404) throw new Error(`MockAPI delete failed with status ${response.status}`);
-}
-
-async function listAllMockKeys() {
-  const rows: MockKey[] = [];
-  const seen = new Set<string>();
-  for (let page = 1; page <= 1000; page++) {
-    const current = await mockRequest<MockKey[]>(`?page=${page}&limit=100&sortBy=createdAt&order=desc`);
-    const fresh = current.filter((row) => {
-      const id = String(row.id ?? row.key ?? "");
-      if (!id || seen.has(id)) return false;
-      seen.add(id);
-      return true;
-    });
-    rows.push(...fresh);
-    if (current.length < 100 || fresh.length === 0) break;
-  }
-  return rows;
-}
-
-async function deleteExpiredMockKeys(keys: MockKey[], now = Math.floor(Date.now() / 1000)) {
-  const expired = keys.filter((key) => isExpiredKey(key, now));
-  for (let index = 0; index < expired.length; index += 5) {
-    await Promise.all(expired.slice(index, index + 5).map((key) => deleteMockKeyIfPresent(key.id ?? key.key)));
-  }
+async function deleteExpiredLicenseRecords(keys: LicenseRecord[], now = Math.floor(Date.now() / 1000)) {
+  const expired = keys.filter(key => isExpiredKey(key, now));
+  if (expired.length) await deleteLicensesByIds(expired.map(key => key.id ?? key.key));
   return expired.length;
 }
 
-function normalize(value: MockKey): MockKey {
-  return { ...value, used: Boolean(value.used), device: value.device ?? "", expire: Number(value.expire ?? 0), createdAt: Number(value.createdAt ?? 0), activatedAt: Number(value.activatedAt ?? 0), expiresAt: Number(value.expiresAt ?? 0) };
-}
-function numericId(value: MockKey) {
+function numericId(value: LicenseRecord) {
   const raw = value.id ?? value.key; let hash = 0;
   for (const char of raw) hash = (hash * 31 + char.charCodeAt(0)) >>> 0;
   return Math.max(1, hash);
 }
-function asLicense(value: MockKey) {
-  const key = normalize(value);
+function asLicense(key: LicenseRecord) {
   const expiresAtSeconds = keyExpirySeconds(key);
   const expires = expiresAtSeconds ? new Date(expiresAtSeconds * 1000) : null;
   const duration = durationFromStoredExpiry(key.type ?? "daily", key.expire ?? 0);
-  return { id: numericId(key), userId: numericId({ ...key, key: `${key.key}:user` }), username: key.username ?? key.key, accessKey: key.key, planId: key.type ?? "custom", durationValue: duration.value, durationUnit: duration.unit, expiresAt: expires, status: key.status ?? (isExpiredKey(key) ? "revoked" : "active"), deviceId: key.device || null, used: Boolean(key.used || key.device || key.activatedAt), lastLoginAt: key.activatedAt ? new Date(key.activatedAt * 1000) : null, createdAt: new Date((key.createdAt ?? 0) * 1000), updatedAt: new Date() };
+  return {
+    id: numericId(key),
+    userId: numericId({ ...key, key: `${key.key}:user` }),
+    username: key.username ?? key.key,
+    accessKey: key.key,
+    planId: key.type ?? "custom",
+    durationValue: duration.value,
+    durationUnit: duration.unit,
+    expiresAt: expires,
+    status: key.status ?? (isExpiredKey(key) ? "revoked" : "active"),
+    deviceId: key.device || null,
+    used: Boolean(key.used || key.device || key.activatedAt),
+    lastLoginAt: key.activatedAt ? new Date(key.activatedAt * 1000) : null,
+    createdAt: new Date(key.createdAt * 1000),
+    updatedAt: new Date(),
+  };
 }
 function bodyInput(input: any) {
   if (input && typeof input === "object" && input["0"] !== undefined) {
@@ -152,7 +116,7 @@ function activationExpirySeconds(type: string, expire: number, activatedAt: numb
   const secondsPerUnit = type === "hourly" ? 60 * 60 : 24 * 60 * 60;
   return activatedAt + Math.max(1, Number(expire) || 1) * secondsPerUnit;
 }
-function keyExpirySeconds(key: MockKey) {
+function keyExpirySeconds(key: LicenseRecord) {
   if (key.type === "perm") return 0;
   const savedExpiry = Number(key.expiresAt ?? 0);
   if (savedExpiry > 0) return savedExpiry;
@@ -160,7 +124,7 @@ function keyExpirySeconds(key: MockKey) {
   if (!activatedAt) return 0;
   return activationExpirySeconds(key.type ?? "daily", Number(key.expire ?? 1), activatedAt);
 }
-function isExpiredKey(key: MockKey, now = Math.floor(Date.now() / 1000)) {
+function isExpiredKey(key: LicenseRecord, now = Math.floor(Date.now() / 1000)) {
   const expiresAt = keyExpirySeconds(key);
   return expiresAt > 0 && expiresAt <= now;
 }
@@ -220,7 +184,7 @@ function buildSensitivity(seed: string, device = "") {
   const value = (index: number, offset: number) => Math.min(200, Math.max(1, base - offset + (n(index) % spread)));
   return { general: value(0, 0), redDot: value(1, 7), scope2x: value(2, 15), scope4x: value(3, 25), awm: value(4, 37) };
 }
-function currentUserKey(session: any, raw: MockKey[]) { return raw.find((item) => item.key === session?.accessKey); }
+function currentUserKey(session: any, raw: LicenseRecord[]) { return raw.find((item) => item.key === session?.accessKey); }
 
 function respond(res: any, status: number, value: unknown) {
   res.statusCode = status;
@@ -243,8 +207,8 @@ export default async function trpc(req: any, res: any) {
 
     if (path === "auth.adminLogin") {
       if (!secret()) return fail(res, 503, "RBXIS_SESSION_SECRET não configurado");
-      if (!ADMIN_KEY) return fail(res, 503, "RBXIS_ADMIN_KEY não configurado");
-      if (String(data.adminKey ?? "").trim() !== ADMIN_KEY) {
+      if (!adminKey()) return fail(res, 503, "RBXIS_ADMIN_KEY não configurado");
+      if (String(data.adminKey ?? "").trim() !== adminKey()) {
         await notifyInvalidAdminLogin(req);
         return fail(res, 401, "Chave administrativa inválida");
       }
@@ -258,9 +222,9 @@ export default async function trpc(req: any, res: any) {
       const deviceId = String(data.deviceId ?? "").trim().slice(0, 160);
       if (!accessKey || deviceId.length < 8) return fail(res, 400, "Informe uma key válida e permita a identificação do dispositivo");
       const now = Math.floor(Date.now() / 1000);
-      const keys = (await listAllMockKeys()).map(normalize);
+      const keys = await listLicenses();
       const key = keys.find((item) => item.key === accessKey);
-      await deleteExpiredMockKeys(keys, now);
+      await deleteExpiredLicenseRecords(keys, now);
       if (!key) return fail(res, 401, "Key inválida");
       if (key.status === "blocked") return fail(res, 403, "Esta key foi bloqueada pelo administrador");
       if (key.status === "revoked") return fail(res, 403, "Esta key foi revogada");
@@ -269,7 +233,7 @@ export default async function trpc(req: any, res: any) {
       const activatedNow = !key.activatedAt;
       const activatedAt = key.activatedAt || now;
       const activationExpiresAt = key.expiresAt || activationExpirySeconds(key.type ?? "daily", Number(key.expire || 1), activatedAt);
-      const updated = normalize(await mockRequest<MockKey>(`/${encodeURIComponent(key.id ?? key.key)}`, { method: "PUT", body: JSON.stringify({ device: deviceId, used: true, activatedAt, expiresAt: activationExpiresAt, onlineAt: now }) }));
+      const updated = await updateLicenseById(key.id ?? key.key, { device: deviceId, used: true, activatedAt, expiresAt: activationExpiresAt, onlineAt: now });
       const sessionToken = tokenForUser(updated);
       res.setHeader("Set-Cookie", `rbxis_session_v3=${sessionToken}; Path=/; HttpOnly; SameSite=Lax; Max-Age=2592000`);
       return ok(res, { success: true, username: updated.key, expiresAt: updated.expiresAt ? new Date(updated.expiresAt * 1000) : null, sessionToken, activatedNow });
@@ -278,8 +242,8 @@ export default async function trpc(req: any, res: any) {
       const session = readSession(req);
       if (!session) return ok(res, null);
       if (session.role === "admin") return ok(res, { role: "admin", username: "CLEADMIN00", name: "CLEADMIN00", email: null });
-      const keys = (await listAllMockKeys()).map(normalize);
-      await deleteExpiredMockKeys(keys);
+      const keys = await listLicenses();
+      await deleteExpiredLicenseRecords(keys);
       const key = keys.find((item) => item.key === session.accessKey);
       if (!key || key.status === "revoked" || key.status === "blocked" || isExpiredKey(key)) return ok(res, null);
       const expiresAt = keyExpirySeconds(key);
@@ -289,26 +253,26 @@ export default async function trpc(req: any, res: any) {
     if (path === "generator.generate" || path === "generator.history" || path === "generator.favorites" || path === "generator.toggleFavorite") {
       const session = readSession(req);
       if (!session || session.role !== "user") return fail(res, 403, "O gerador é exclusivo para usuários");
-      const keys = (await listAllMockKeys()).map(normalize);
-      await deleteExpiredMockKeys(keys);
+      const keys = await listLicenses();
+      await deleteExpiredLicenseRecords(keys);
       const userKey = currentUserKey(session, keys);
       if (!userKey || userKey.status === "revoked" || userKey.status === "blocked" || isExpiredKey(userKey)) return fail(res, 403, "A licença não está ativa");
       const history = Array.isArray(userKey.history) ? userKey.history : [];
       if (path === "generator.history" || path === "generator.favorites") return ok(res, history.filter((item) => path === "generator.history" || item.favorite));
       if (path === "generator.toggleFavorite") {
         const id = Number(data.historyId); const next = history.map((item) => item.id === id ? { ...item, favorite: !item.favorite } : item);
-        await mockRequest<MockKey>(`/${encodeURIComponent(userKey.id ?? userKey.key)}`, { method: "PUT", body: JSON.stringify({ history: next }) });
+        await updateLicenseById(userKey.id ?? userKey.key, { history: next });
         return ok(res, { success: true });
       }
       const values = buildSensitivity(`${userKey.key}:${data.operatingSystem}:${data.device}:${data.performance}`, String(data.device ?? ""));
       const record = { id: Date.now(), operatingSystem: data.operatingSystem, device: data.device, performance: data.performance, ...values, favorite: false, createdAt: new Date().toISOString() };
-      await mockRequest<MockKey>(`/${encodeURIComponent(userKey.id ?? userKey.key)}`, { method: "PUT", body: JSON.stringify({ history: [record, ...history].slice(0, 100), onlineAt: Math.floor(Date.now() / 1000) }) });
+      await updateLicenseById(userKey.id ?? userKey.key, { history: [record, ...history].slice(0, 100), onlineAt: Math.floor(Date.now() / 1000) });
       return ok(res, { values, historyId: record.id });
     }
     if (!readAdminSession(req)) return fail(res, 401, "Sessão administrativa inválida");
 
-    const raw = (await listAllMockKeys()).map(normalize);
-    await deleteExpiredMockKeys(raw);
+    const raw = await listLicenses();
+    await deleteExpiredLicenseRecords(raw);
     const availableKeys = raw.filter((key) => !isExpiredKey(key));
     if (path === "admin.licenses") return ok(res, availableKeys.map(asLicense));
     if (path === "admin.stats") {
@@ -317,7 +281,7 @@ export default async function trpc(req: any, res: any) {
     }
     if (path === "admin.resetAll") {
       if (data.confirm !== true) return fail(res, 400, "Confirme o reset total antes de excluir as keys");
-      for (const key of availableKeys) await mockRequest<void>(`/${encodeURIComponent(key.id ?? key.key)}`, { method: "DELETE" });
+      await deleteLicensesByIds(availableKeys.map(key => key.id ?? key.key));
       return ok(res, { success: true, count: availableKeys.length });
     }
     const match = (id: number) => availableKeys.find((value) => numericId(value) === id);
@@ -336,12 +300,12 @@ export default async function trpc(req: any, res: any) {
       const now = Math.floor(Date.now() / 1000);
       const type = planId;
       const expire = storedExpiryForPlan(type, durationValue, durationUnit as (typeof DURATION_UNITS)[number]);
-      const created = await mockRequest<MockKey>("", { method: "POST", body: JSON.stringify({ key: `CLEAN-SENSI-${type}-${randomBytes(6).toString("hex").toUpperCase()}`, username, used: false, device: "", expire, type, createdAt: now, activatedAt: 0, expiresAt: 0, status: "active" }) });
+      const created = await createPurpouLicense({ username, type, expire, now });
       return ok(res, asLicense(created));
     }
     const id = Number(data.id); const current = match(id);
     if (!current) return fail(res, 404, "Licença não encontrada");
-    if (path === "admin.deleteLicense") { await mockRequest(`/${encodeURIComponent(current.id ?? current.key)}`, { method: "DELETE" }); return ok(res, { success: true }); }
+    if (path === "admin.deleteLicense") { await deleteLicenseById(current.id ?? current.key); return ok(res, { success: true }); }
     const patch: any = {};
     if (path === "admin.revokeLicense") patch.status = "revoked";
     else if (path === "admin.blockLicense") patch.status = "blocked";
@@ -369,8 +333,9 @@ export default async function trpc(req: any, res: any) {
       }
     }
     else return fail(res, 404, `Procedure not found: ${path}`);
-    return ok(res, asLicense(await mockRequest<MockKey>(`/${encodeURIComponent(current.id ?? current.key)}`, { method: "PUT", body: JSON.stringify(patch) })));
-  } catch (error: any) { return fail(res, 500, error?.message ?? "Internal server error"); }
+    return ok(res, asLicense(await updateLicenseById(current.id ?? current.key, patch)));
+  } catch (error: unknown) {
+    if (error instanceof LicenseApiError) return fail(res, error.httpStatus, error.message);
+    return fail(res, 500, "Internal server error");
+  }
 }
-
-void createHash;
