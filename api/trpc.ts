@@ -1,6 +1,13 @@
 import { createHash, createHmac, timingSafeEqual } from "node:crypto";
 import superjson from "superjson";
-import { createLicense as createPurpouLicense, deleteLicenseById, deleteLicensesByIds, LicenseApiError, listLicenses, updateLicenseById, type LicenseRecord } from "../server/licenses-api";
+import type { LicenseRecord } from "../server/licenses-api";
+
+type LicenseApi = typeof import("../server/licenses-api");
+let licenseApiPromise: Promise<LicenseApi> | undefined;
+function getLicenseApi() {
+  licenseApiPromise ??= import("../server/licenses-api");
+  return licenseApiPromise;
+}
 
 const adminKey = () => process.env.RBXIS_ADMIN_KEY?.trim() || "";
 const DURATION_UNITS = ["hours", "days", "weeks", "months", "years"] as const;
@@ -73,7 +80,10 @@ function readAdminSession(req: any) {
 
 async function deleteExpiredLicenseRecords(keys: LicenseRecord[], now = Math.floor(Date.now() / 1000)) {
   const expired = keys.filter(key => isExpiredKey(key, now));
-  if (expired.length) await deleteLicensesByIds(expired.map(key => key.id ?? key.key));
+  if (expired.length) {
+    const { deleteLicensesByIds } = await getLicenseApi();
+    await deleteLicensesByIds(expired.map(key => key.id ?? key.key));
+  }
   return expired.length;
 }
 
@@ -222,6 +232,7 @@ export default async function trpc(req: any, res: any) {
       const deviceId = String(data.deviceId ?? "").trim().slice(0, 160);
       if (!accessKey || deviceId.length < 8) return fail(res, 400, "Informe uma key válida e permita a identificação do dispositivo");
       const now = Math.floor(Date.now() / 1000);
+      const { listLicenses, updateLicenseById } = await getLicenseApi();
       const keys = await listLicenses();
       const key = keys.find((item) => item.key === accessKey);
       await deleteExpiredLicenseRecords(keys, now);
@@ -242,6 +253,7 @@ export default async function trpc(req: any, res: any) {
       const session = readSession(req);
       if (!session) return ok(res, null);
       if (session.role === "admin") return ok(res, { role: "admin", username: "CLEADMIN00", name: "CLEADMIN00", email: null });
+      const { listLicenses } = await getLicenseApi();
       const keys = await listLicenses();
       await deleteExpiredLicenseRecords(keys);
       const key = keys.find((item) => item.key === session.accessKey);
@@ -253,6 +265,7 @@ export default async function trpc(req: any, res: any) {
     if (path === "generator.generate" || path === "generator.history" || path === "generator.favorites" || path === "generator.toggleFavorite") {
       const session = readSession(req);
       if (!session || session.role !== "user") return fail(res, 403, "O gerador é exclusivo para usuários");
+      const { listLicenses, updateLicenseById } = await getLicenseApi();
       const keys = await listLicenses();
       await deleteExpiredLicenseRecords(keys);
       const userKey = currentUserKey(session, keys);
@@ -271,6 +284,7 @@ export default async function trpc(req: any, res: any) {
     }
     if (!readAdminSession(req)) return fail(res, 401, "Sessão administrativa inválida");
 
+    const { createLicense: createPurpouLicense, deleteLicenseById, deleteLicensesByIds, listLicenses, updateLicenseById } = await getLicenseApi();
     const raw = await listLicenses();
     await deleteExpiredLicenseRecords(raw);
     const availableKeys = raw.filter((key) => !isExpiredKey(key));
@@ -335,7 +349,10 @@ export default async function trpc(req: any, res: any) {
     else return fail(res, 404, `Procedure not found: ${path}`);
     return ok(res, asLicense(await updateLicenseById(current.id ?? current.key, patch)));
   } catch (error: unknown) {
-    if (error instanceof LicenseApiError) return fail(res, error.httpStatus, error.message);
+    if (error && typeof error === "object" && "httpStatus" in error && "message" in error) {
+      const typed = error as { httpStatus: number; message: string };
+      return fail(res, typed.httpStatus, typed.message);
+    }
     return fail(res, 500, "Internal server error");
   }
 }
